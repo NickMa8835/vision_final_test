@@ -1,0 +1,20 @@
+mask_close_height: 1
+blue_hsv:
+  lower: [90, 60, 80]
+  upper: [135, 255, 255]
+min_contour_area: 12.0
+min_contour_aspect_ratio: 2.0
+light_pair:
+  min_height_ratio: 0.65
+  max_y_offset_ratio: 0.30
+  min_x_gap_ratio: 0.80
+  max_x_gap_ratio: 6.00
+  max_angle_difference_deg: 20.0
+red_hsv:
+  low:
+    lower: [0, 60, 80]
+    upper: [10, 255, 255]
+  high:
+    lower: [170, 60, 80]
+    upper: [179, 255, 255]
+armor_size_threshold: 3.75

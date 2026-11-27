@@ -6,9 +6,12 @@ find_package(catkin REQUIRED COMPONENTS
   sensor_msgs
   image_transport
   cv_bridge
+  geometry_msgs
+  tf2
+  tf2_ros
 )
 
-find_package(OpenCV 4 REQUIRED COMPONENTS core imgproc)
+find_package(OpenCV 4 REQUIRED COMPONENTS core imgproc calib3d)
 catkin_package()
 
 add_executable(ft_image_input src/image_input.cpp)

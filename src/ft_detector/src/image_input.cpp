@@ -10,6 +10,108 @@
 #include <algorithm>                 
 #include <string>      
 #include <utility>
+#include <opencv2/calib3d.hpp>
+#include <geometry_msgs/TransformStamped.h>
+#include <tf2/LinearMath/Matrix3x3.h>
+#include <tf2/LinearMath/Quaternion.h>
+#include <tf2_ros/transform_broadcaster.h>
+
+  // 端点确定：返回一根灯条的两个端点，first 是上端，second 是下端。
+  std::pair<cv::Point2f, cv::Point2f> get_light_endpoints(
+    const cv::RotatedRect& light) {
+    cv::Point2f corners[4];
+    light.points(corners);
+  // 相邻的两条边中，较短的一条就是灯条的短边。
+  const double edge_01 = cv::norm(corners[1] - corners[0]);
+  const double edge_12 = cv::norm(corners[2] - corners[1]);
+
+   cv::Point2f top;
+   cv::Point2f bottom;
+   if (edge_01 <= edge_12) {
+    top = (corners[0] + corners[1]) * 0.5f;
+    bottom = (corners[2] + corners[3]) * 0.5f;
+    } 
+   else {
+    top = (corners[1] + corners[2]) * 0.5f;
+    bottom = (corners[3] + corners[0]) * 0.5f;
+    }
+  // 图像的 y 向下增大，所以 y 较小的端点在上面。
+   if (top.y > bottom.y) {
+    std::swap(top, bottom);
+   }
+   return {top, bottom};
+  }
+
+  //把成功解算的结果装在一起
+  struct ArmorPose {
+  cv::Vec3d rvec;
+  cv::Vec3d tvec;
+  double error_px;
+  };
+
+  bool draw_armor_pose(const std::vector<cv::Point2f>& image_points,
+                     double width_m,
+                     double light_length_m,
+                     const sensor_msgs::CameraInfo& info,
+                     cv::Mat& debug_image,
+                     ArmorPose& pose) {
+
+  // K[0] 和 K[4] 对应 fx、fy。四点需要围成一个凸四边形。
+  if (info.K[0] <= 0.0 || info.K[4] <= 0.0 ||
+      !cv::isContourConvex(image_points)) {
+    return false;
+  }
+
+  const float half_width = static_cast<float>(width_m / 2.0);
+  const float half_length = static_cast<float>(light_length_m / 2.0);
+  const std::vector<cv::Point3f> object_points = {
+      {-half_width, -half_length, 0.0f},
+      { half_width, -half_length, 0.0f},
+      { half_width,  half_length, 0.0f},
+      {-half_width,  half_length, 0.0f}
+  };
+
+  // CameraInfo 的 K 是按行存放的 9 个数，D 是畸变系数。
+  const cv::Matx33d camera_matrix(info.K.data());
+  const cv::Mat distortion(info.D, true);
+
+  // IPPE 适用于这里的平面四点。tvec 的单位随实物点，这里是米。
+  cv::Vec3d rvec, tvec;
+  if (!cv::solvePnP(object_points, image_points, camera_matrix, distortion,
+                    rvec, tvec, false, cv::SOLVEPNP_IPPE) ||
+      !cv::checkRange(rvec) || !cv::checkRange(tvec) || tvec[2] <= 0.0) {
+    return false;
+  }
+
+  // 从板的原点出发，沿 X、Y、Z 各画一段 3 cm 的轴。
+  const std::vector<cv::Point3f> axis_points = {
+      {0.0f, 0.0f, 0.0f},
+      {0.03f, 0.0f, 0.0f},
+      {0.0f, 0.03f, 0.0f},
+      {0.0f, 0.0f, 0.03f}
+  };
+  std::vector<cv::Point2f> axis_pixels;
+  cv::projectPoints(axis_points, rvec, tvec, camera_matrix, distortion,
+                   axis_pixels);
+
+  // BGR 顺序下分别是红、绿、蓝，对应 X、Y、Z。
+  const cv::Scalar colors[] = {{0, 0, 255}, {0, 255, 0}, {255, 0, 0}};
+  for (int axis = 0; axis < 3; ++axis) {
+    cv::line(debug_image, axis_pixels[0], axis_pixels[axis + 1],
+             colors[axis], 2, cv::LINE_AA);
+  }
+
+  // 把实物四点投回图像，算它们与检测点之间的均方根像素误差。
+  std::vector<cv::Point2f> projected_points;
+  cv::projectPoints(object_points, rvec, tvec, camera_matrix, distortion,
+                   projected_points);
+  const double error_px =
+      cv::norm(image_points, projected_points, cv::NORM_L2) /
+      std::sqrt(static_cast<double>(image_points.size()));
+
+   pose = {rvec, tvec, error_px};
+   return true;
+  } 
 
 int main(int argc, char** argv) {
   ros::init(argc, argv, "ft_image_input");
@@ -96,7 +198,15 @@ int main(int argc, char** argv) {
     const cv::Mat close_kernel = cv::getStructuringElement(
     cv::MORPH_RECT, cv::Size(1, mask_close_height));
 
-  const auto on_image = [&debug_pub, &latest_camera_info, &blue_lower, &blue_upper, &min_contour_area,&pair_params, &red_low_lower, &red_low_upper, &red_high_lower, &red_high_upper, &armor_size_threshold, &has_armor_size_threshold, &close_kernel](const sensor_msgs::ImageConstPtr& msg) {
+    std::vector<double> small_geometry;
+    std::vector<double> large_geometry;
+    private_node.getParam("armor_geometry/small", small_geometry);
+    private_node.getParam("armor_geometry/large", large_geometry); 
+
+    //创建发布器
+    tf2_ros::TransformBroadcaster tf_broadcaster;
+
+  const auto on_image = [&debug_pub, &latest_camera_info, &blue_lower, &blue_upper, &min_contour_area,&pair_params, &red_low_lower, &red_low_upper, &red_high_lower, &red_high_upper, &armor_size_threshold, &has_armor_size_threshold, &close_kernel, &small_geometry, &large_geometry, &tf_broadcaster](const sensor_msgs::ImageConstPtr& msg) {
     try {
       const auto image = cv_bridge::toCvShare(msg, sensor_msgs::image_encodings::BGR8);
       ROS_INFO_STREAM_ONCE("OpenCV image: "
@@ -206,6 +316,32 @@ int main(int argc, char** argv) {
     const cv::Rect pair_box = light_candidates[i].boundingRect() |
                             light_candidates[j].boundingRect();
     cv::rectangle(debug_image, pair_box, cv::Scalar(0, 255, 255), 2);
+    // 用两根灯条中心的 x 判断左右。图像里 x 越小，位置越靠左。
+    const bool first_is_left = light_candidates[i].center.x <
+                           light_candidates[j].center.x;
+
+    const auto left_endpoints =
+       get_light_endpoints(light_candidates[first_is_left ? i : j]);
+    const auto right_endpoints =
+       get_light_endpoints(light_candidates[first_is_left ? j : i]);
+
+    // 每根灯条的 first 是上端，second 是下端。 
+    const std::vector<cv::Point2f> image_points = {
+      left_endpoints.first,    // 0：左上
+      right_endpoints.first,   // 1：右上
+      right_endpoints.second,  // 2：右下
+      left_endpoints.second    // 3：左下
+    };
+
+    for (std::size_t point_id = 0; point_id < image_points.size(); ++point_id) 
+    {
+    const cv::Point2f& point = image_points[point_id];
+    const cv::Point pixel(cvRound(point.x), cvRound(point.y));
+
+    cv::circle(debug_image, pixel, 3, cv::Scalar(255, 0, 255), cv::FILLED);
+    cv::putText(debug_image, std::to_string(point_id), pixel + cv::Point(5, 8),
+              cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(255, 0, 255), 1);
+    }
     std::string label = cv::format("x=%.2f y=%.2f", pair.x_gap_ratio,pair.y_offset_ratio);
     if (has_armor_size_threshold) {
       label += pair.x_gap_ratio >= armor_size_threshold ? " LARGE" : " SMALL";
@@ -213,10 +349,56 @@ int main(int argc, char** argv) {
 
       label.insert(0, color_prefix);
       label.insert(0, cv::format("ID=%d ", detection_id));
-        ++detection_id;
+        
+  if (latest_camera_info && has_armor_size_threshold) {
+      const bool is_large = pair.x_gap_ratio >= armor_size_threshold;
+      const auto& geometry = is_large ? large_geometry : small_geometry;
+
+  if (geometry.size() == 2 && geometry[0] > 0.0 && geometry[1] > 0.0) {
+     ArmorPose pose{};
+     if (draw_armor_pose(image_points, geometry[0], geometry[1],
+                    *latest_camera_info, debug_image, pose)) {
+     label += cv::format(" z=%.2fm err=%.1fpx", pose.tvec[2], pose.error_px);
+
+    // rvec → 3×3 旋转矩阵 → ROS 四元数。
+    cv::Matx33d rotation_matrix;
+    cv::Rodrigues(pose.rvec, rotation_matrix);
+
+    const tf2::Matrix3x3 tf_rotation(
+      rotation_matrix(0, 0), rotation_matrix(0, 1), rotation_matrix(0, 2),
+      rotation_matrix(1, 0), rotation_matrix(1, 1), rotation_matrix(1, 2),
+      rotation_matrix(2, 0), rotation_matrix(2, 1), rotation_matrix(2, 2));
+
+    tf2::Quaternion rotation;
+    tf_rotation.getRotation(rotation);
+    rotation.normalize();
+
+    geometry_msgs::TransformStamped transform;
+    transform.header.stamp = msg->header.stamp;
+    transform.header.frame_id = latest_camera_info->header.frame_id;
+    transform.child_frame_id = "armor_" + std::to_string(detection_id);
+
+    transform.transform.translation.x = pose.tvec[0];
+    transform.transform.translation.y = pose.tvec[1];
+    transform.transform.translation.z = pose.tvec[2];
+    transform.transform.rotation.x = rotation.x();
+    transform.transform.rotation.y = rotation.y();
+    transform.transform.rotation.z = rotation.z();
+    transform.transform.rotation.w = rotation.w();
+
+    tf_broadcaster.sendTransform(transform);
+    } else {
+      label += " PnP invalid";
+    }
+    }
+      else {
+        label += " PnP: geometry pending";
+      }
+    }
       cv::putText(debug_image, label,
                             cv::Point(std::max(0, pair_box.x), std::max(16, pair_box.y - 4)),
                             cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 255, 255), 1);
+      ++detection_id;
    }
   }
       const cv_bridge::CvImage output_image(msg->header, sensor_msgs::image_encodings::BGR8, debug_image);

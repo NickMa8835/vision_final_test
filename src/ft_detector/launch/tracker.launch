@@ -1,0 +1,5 @@
+<launch>
+  <node pkg="ft_detector" type="ft_tracker" name="ft_tracker" output="screen">
+    <rosparam command="load" file="$(find ft_detector)/config/tracker.yaml" />
+  </node>
+</launch>

@@ -15,6 +15,11 @@
 #include <tf2/LinearMath/Matrix3x3.h>
 #include <tf2/LinearMath/Quaternion.h>
 #include <tf2_ros/transform_broadcaster.h>
+#include <ft_detector/ArmorDetection.h>
+#include <ft_detector/ArmorDetections.h>
+#include <cstdint>
+#include <dynamic_reconfigure/server.h>
+#include <ft_detector/DetectorConfig.h>
 
   // 端点确定：返回一根灯条的两个端点，first 是上端，second 是下端。
   std::pair<cv::Point2f, cv::Point2f> get_light_endpoints(
@@ -117,6 +122,17 @@ int main(int argc, char** argv) {
   ros::init(argc, argv, "ft_image_input");
   ros::NodeHandle node;
   ros::NodeHandle private_node("~");
+  std::string image_topic, camera_info_topic, debug_image_topic, detection_topic;
+int queue_size = 0;
+
+  if (!private_node.getParam("topics/image", image_topic) ||
+      !private_node.getParam("topics/camera_info", camera_info_topic) ||
+      !private_node.getParam("topics/debug_image", debug_image_topic) ||
+      !private_node.getParam("topics/detection", detection_topic) ||
+      !private_node.getParam("queue_size", queue_size) || queue_size < 1) 
+      {ROS_FATAL("Missing topic parameters or invalid queue_size");
+      return 1;
+      }
   std::vector<int> lower_hsv;
   std::vector<int> upper_hsv;
   if (!private_node.getParam("blue_hsv/lower", lower_hsv) ||
@@ -124,8 +140,8 @@ int main(int argc, char** argv) {
     lower_hsv.size() != 3 || upper_hsv.size() != 3) {
   ROS_FATAL("Expected blue_hsv/lower and blue_hsv/upper with three integers each");
   return 1;}
-  const cv::Scalar blue_lower(lower_hsv[0], lower_hsv[1], lower_hsv[2]);
-  const cv::Scalar blue_upper(upper_hsv[0], upper_hsv[1], upper_hsv[2]);
+  cv::Scalar blue_lower(lower_hsv[0], lower_hsv[1], lower_hsv[2]);
+  cv::Scalar blue_upper(upper_hsv[0], upper_hsv[1], upper_hsv[2]);
   double min_contour_area = 0.0;
   if (!private_node.getParam("min_contour_area", min_contour_area)) {
   ROS_FATAL("Missing parameter: min_contour_area");
@@ -157,7 +173,7 @@ int main(int argc, char** argv) {
 
   image_transport::ImageTransport transport(node);
 
-  const auto debug_pub = transport.advertise("/ft/debug/image", 1);
+  const auto debug_pub = transport.advertise(debug_image_topic, queue_size);
 
   sensor_msgs::CameraInfoConstPtr latest_camera_info;
   const auto on_camera_info =
@@ -165,7 +181,7 @@ int main(int argc, char** argv) {
       latest_camera_info = msg;
     };
     const ros::Subscriber camera_info_sub = node.subscribe<sensor_msgs::CameraInfo>(
-    "camera_info_in", 1, on_camera_info);
+    camera_info_topic, queue_size, on_camera_info);
   struct LightPairParams {
     double min_height_ratio;
     double max_y_offset_ratio;
@@ -206,7 +222,65 @@ int main(int argc, char** argv) {
     //创建发布器
     tf2_ros::TransformBroadcaster tf_broadcaster;
 
-  const auto on_image = [&debug_pub, &latest_camera_info, &blue_lower, &blue_upper, &min_contour_area,&pair_params, &red_low_lower, &red_low_upper, &red_high_lower, &red_high_upper, &armor_size_threshold, &has_armor_size_threshold, &close_kernel, &small_geometry, &large_geometry, &tf_broadcaster](const sensor_msgs::ImageConstPtr& msg) {
+    const ros::Publisher detection_pub =
+    node.advertise<ft_detector::ArmorDetections>(detection_topic, queue_size);
+
+    //5动态调参
+    dynamic_reconfigure::Server<ft_detector::DetectorConfig> config_server(private_node);
+
+    ft_detector::DetectorConfig initial = ft_detector::DetectorConfig::__getDefault__();
+    initial.blue_h_min = blue_lower[0];
+    initial.blue_s_min = blue_lower[1];
+    initial.blue_v_min = blue_lower[2];
+    initial.blue_h_max = blue_upper[0];
+    initial.blue_s_max = blue_upper[1];
+    initial.blue_v_max = blue_upper[2];
+
+    initial.red_low_h_min = red_low_lower[0];
+    initial.red_low_s_min = red_low_lower[1];
+    initial.red_low_v_min = red_low_lower[2];
+    initial.red_low_h_max = red_low_upper[0];
+    initial.red_low_s_max = red_low_upper[1];
+    initial.red_low_v_max = red_low_upper[2];
+
+    initial.red_high_h_min = red_high_lower[0];
+    initial.red_high_s_min = red_high_lower[1];
+    initial.red_high_v_min = red_high_lower[2];
+    initial.red_high_h_max = red_high_upper[0];
+    initial.red_high_s_max = red_high_upper[1];
+    initial.red_high_v_max = red_high_upper[2];
+
+    initial.min_contour_area = min_contour_area;
+    initial.max_x_gap_ratio = pair_params.max_x_gap_ratio;
+    initial.max_angle_difference_deg = pair_params.max_angle_difference_deg;
+    config_server.updateConfig(initial);
+
+    config_server.setCallback(
+      [&](ft_detector::DetectorConfig& config, std::uint32_t) {
+        blue_lower = cv::Scalar(config.blue_h_min, config.blue_s_min, config.blue_v_min);
+        blue_upper = cv::Scalar(config.blue_h_max, config.blue_s_max, config.blue_v_max);
+        red_low_lower = cv::Scalar(config.red_low_h_min, config.red_low_s_min,
+                                config.red_low_v_min);
+        red_low_upper = cv::Scalar(config.red_low_h_max, config.red_low_s_max,
+                                config.red_low_v_max);
+        red_high_lower = cv::Scalar(config.red_high_h_min, config.red_high_s_min,
+                                 config.red_high_v_min);
+        red_high_upper = cv::Scalar(config.red_high_h_max, config.red_high_s_max,
+                                 config.red_high_v_max);
+        min_contour_area = config.min_contour_area;
+        pair_params.max_x_gap_ratio = config.max_x_gap_ratio;
+        pair_params.max_angle_difference_deg = config.max_angle_difference_deg;
+     });
+
+    double min_contour_aspect_ratio = 0.0;
+    double min_contour_fill_ratio = 0.0;
+    if (!private_node.getParam("min_contour_aspect_ratio", min_contour_aspect_ratio) ||
+        !private_node.getParam("min_contour_fill_ratio", min_contour_fill_ratio)) {
+      ROS_FATAL("Missing contour shape parameters");
+      return 1;
+    }
+
+  const auto on_image = [&debug_pub, &latest_camera_info, &blue_lower, &blue_upper, &min_contour_area,&pair_params, &red_low_lower, &red_low_upper, &red_high_lower, &red_high_upper, &armor_size_threshold, &has_armor_size_threshold, &close_kernel, &small_geometry, &large_geometry, &tf_broadcaster, &detection_pub, &min_contour_aspect_ratio, &min_contour_fill_ratio](const sensor_msgs::ImageConstPtr& msg) {
     try {
       const auto image = cv_bridge::toCvShare(msg, sensor_msgs::image_encodings::BGR8);
       ROS_INFO_STREAM_ONCE("OpenCV image: "
@@ -232,6 +306,10 @@ int main(int argc, char** argv) {
       //ID编号
       int detection_id = 0;
 
+      // 每次收到一帧图像，就创建一份新的检测结果。
+      ft_detector::ArmorDetections frame_detections;
+      frame_detections.header = msg->header;
+
     const cv::Mat* const masks[] = {&blue_mask, &red_mask};
     for (int color_index = 0; color_index < 2; ++color_index) {
       const cv::Mat& mask = *masks[color_index];
@@ -250,6 +328,18 @@ int main(int argc, char** argv) {
          continue;  // 这个轮廓太小，直接检查下一个。
         }
       const cv::RotatedRect box = cv::minAreaRect(contours[i]);
+      const double long_side = std::max(box.size.width, box.size.height);
+      const double short_side = std::min(box.size.width, box.size.height);
+      if (short_side <= 0.0) {
+         continue;
+        }
+
+      const double aspect_ratio = long_side / short_side;
+      const double fill_ratio = area / (long_side * short_side);
+      if (aspect_ratio < min_contour_aspect_ratio ||
+          fill_ratio < min_contour_fill_ratio) {
+          continue;
+      }
       light_candidates.push_back(box);
       // 这里传 i，只画当前通过面积检查的这一条轮廓。
       cv::drawContours(debug_image, contours, i, cv::Scalar(0, 255, 0), 2);
@@ -387,6 +477,20 @@ int main(int argc, char** argv) {
     transform.transform.rotation.w = rotation.w();
 
     tf_broadcaster.sendTransform(transform);
+
+    ft_detector::ArmorDetection detection;
+    detection.id = detection_id;
+    detection.is_red = (color_index == 1);  // 当前循环中 0 是蓝色，1 是红色。
+    detection.is_large_armor = is_large;
+
+    // TF 和检测消息共用同一份位置和四元数。
+    detection.pose.position.x = transform.transform.translation.x;
+    detection.pose.position.y = transform.transform.translation.y;
+    detection.pose.position.z = transform.transform.translation.z;
+    detection.pose.orientation = transform.transform.rotation;
+
+    frame_detections.header.frame_id = transform.header.frame_id;
+    frame_detections.detections.push_back(detection);
     } else {
       label += " PnP invalid";
     }
@@ -403,6 +507,24 @@ int main(int argc, char** argv) {
   }
       const cv_bridge::CvImage output_image(msg->header, sensor_msgs::image_encodings::BGR8, debug_image);
       debug_pub.publish(output_image.toImageMsg());
+      
+      // 掩膜是单通道，先转成三通道，才能和两张彩色图拼在一起。
+      // 黑色还是黑色，白色还是白色。
+     /* cv::Mat mask_view;
+      cv::cvtColor(red_mask, mask_view, cv::COLOR_GRAY2BGR);
+
+      // 从左到右依次是原图、HSV 红色掩膜、带绿线和黄框的调试图。
+      cv::Mat comparison_image;
+      cv::hconcat(
+        std::vector<cv::Mat>{image->image, mask_view, debug_image},
+        comparison_image);
+
+     const cv_bridge::CvImage output_image(
+     msg->header, sensor_msgs::image_encodings::BGR8, comparison_image);
+     debug_pub.publish(output_image.toImageMsg());
+    */ 
+    
+      detection_pub.publish(frame_detections);
     }
      catch (const cv_bridge::Exception& error) {
       ROS_ERROR_STREAM_THROTTLE(2.0, error.what());
@@ -410,7 +532,7 @@ int main(int argc, char** argv) {
   };
 
   const image_transport::Subscriber image_sub = transport.subscribe(
-    node.resolveName("image_in"), 1, on_image, ros::VoidPtr(),
+    node.resolveName(image_topic), queue_size, on_image, ros::VoidPtr(),
     image_transport::TransportHints("compressed"));
 
   ros::spin();

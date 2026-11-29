@@ -4,6 +4,7 @@ blue_hsv:
   upper: [135, 255, 255]
 min_contour_area: 12.0
 min_contour_aspect_ratio: 2.0
+min_contour_fill_ratio: 0.20
 light_pair:
   min_height_ratio: 0.65
   max_y_offset_ratio: 0.30
@@ -13,7 +14,7 @@ light_pair:
 red_hsv:
   low:
     lower: [0, 60, 80]
-    upper: [10, 255, 255]
+    upper: [20, 255, 255]
   high:
     lower: [170, 60, 80]
     upper: [179, 255, 255]
@@ -21,3 +22,9 @@ armor_size_threshold: 3.75
 armor_geometry:
   small: [0.135, 0.060]  # [灯条中心距 W, 灯条长度 L]，单位 m
   large: [0.230, 0.060]
+topics:
+  image: /hk_camera/image_raw
+  camera_info: /hk_camera/camera_info
+  debug_image: /ft/debug/image
+  detection: /ft/detection
+queue_size: 1

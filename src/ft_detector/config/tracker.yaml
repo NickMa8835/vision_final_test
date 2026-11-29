@@ -1,0 +1,10 @@
+detection_topic: /ft/detection
+track_topic: /ft/track
+marker_topic: /ft/debug/marker
+queue_size: 1
+
+alpha: 0.60
+beta: 0.05
+association_distance_m: 0.40
+lost_timeout_s: 0.50
+prediction_time_s: 0.10

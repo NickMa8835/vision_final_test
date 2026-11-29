@@ -1,0 +1,15 @@
+<launch>
+  <!-- 默认演示 blue_1.bag，换包时可以传入对应的相机坐标系。 -->
+  <arg name="fixed_frame" default="camera_optical_frame"/>
+
+  <!-- 使用 rosbag 发布的录像时间。 -->
+  <param name="/use_sim_time" type="bool" value="true"/>
+
+  <!-- 复用已经验证过的启动文件，由它们各自加载 YAML。 -->
+  <include file="$(find ft_detector)/launch/blue_mask.launch"/>
+  <include file="$(find ft_detector)/launch/tracker.launch"/>
+
+  <!-- -d 加载RViz 配置，-f 指定参考坐标系。 -->
+  <node pkg="rviz" type="rviz" name="ft_demo_rviz"
+        args="-d $(find ft_detector)/config/ft_demo.rviz -f $(arg fixed_frame)"/>
+</launch>
